@@ -1,0 +1,1146 @@
+import React, { useState, useEffect } from 'react';
+import {
+  View,
+  Text,
+  StyleSheet,
+  TouchableOpacity,
+  TextInput,
+  FlatList,
+  Alert,
+  SafeAreaView,
+  ScrollView,
+} from 'react-native';
+import { LinearGradient } from 'expo-linear-gradient';
+import { theme } from '../theme';
+import { useApp } from '../context/AppContext';
+import { analyzeTrade } from '../services/openai';
+import { getAllPlayers, getLeagueRosters } from '../services/sleeperAPI';
+
+const TradeScreen = () => {
+  const {
+    tradeYourPlayers,
+    tradeTheirPlayers,
+    tradeAnalysis,
+    updateTradeYourPlayers,
+    updateTradeTheirPlayers,
+    setTradeAnalysis,
+    isLoading,
+    setLoading,
+    sleeperConnected,
+    sleeperUser,
+    sleeperLeague,
+    userRoster,
+  } = useApp();
+
+  const [leagueType, setLeagueType] = useState('redraft');
+  const [userRosterPlayers, setUserRosterPlayers] = useState([]);
+  const [leagueMembers, setLeagueMembers] = useState([]);
+  const [selectedOpponent, setSelectedOpponent] = useState(null);
+  const [opponentRosterPlayers, setOpponentRosterPlayers] = useState([]);
+  const [loadingRoster, setLoadingRoster] = useState(false);
+  const [allLeaguePlayers, setAllLeaguePlayers] = useState([]);
+  const [playerSearchText, setPlayerSearchText] = useState('');
+  const [searchResults, setSearchResults] = useState([]);
+  const [showSearchResults, setShowSearchResults] = useState(false);
+
+
+  const removePlayer = (playerId, isYourPlayer) => {
+    if (isYourPlayer) {
+      updateTradeYourPlayers(tradeYourPlayers.filter(p => p.id !== playerId));
+    } else {
+      updateTradeTheirPlayers(tradeTheirPlayers.filter(p => p.id !== playerId));
+    }
+  };
+
+  const analyzeTheTrade = async () => {
+    if (tradeYourPlayers.length === 0 || tradeTheirPlayers.length === 0) {
+      Alert.alert('Error', 'Please add players to both sides of the trade');
+      return;
+    }
+
+    setLoading(true);
+    try {
+      // Prepare user context for personalized analysis
+      let userContext = {};
+      
+      if (sleeperConnected && userRoster) {
+        const allPlayers = await getAllPlayers();
+        userContext = {
+          userRoster,
+          allPlayers,
+          sleeperLeague,
+          sleeperUser
+        };
+      }
+      
+      const analysis = await analyzeTrade(tradeYourPlayers, tradeTheirPlayers, leagueType, userContext);
+      setTradeAnalysis(analysis);
+    } catch (error) {
+      Alert.alert('Error', 'Failed to analyze trade. Please try again.');
+      console.error('Trade analysis error:', error);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const clearTrade = () => {
+    updateTradeYourPlayers([]);
+    updateTradeTheirPlayers([]);
+    setTradeAnalysis(null);
+  };
+
+  // Fetch user roster players
+  const fetchUserRoster = async () => {
+    if (!sleeperConnected || !userRoster || !userRoster.players) return;
+    
+    setLoadingRoster(true);
+    try {
+      const allPlayers = await getAllPlayers();
+      const players = userRoster.players.map(playerId => {
+        const player = allPlayers[playerId];
+        if (!player) return null;
+        
+        return {
+          id: playerId,
+          name: `${player.first_name} ${player.last_name}`,
+          position: player.position,
+          team: player.team,
+          isStarter: userRoster.starters && userRoster.starters.includes(playerId)
+        };
+      }).filter(Boolean);
+      
+      setUserRosterPlayers(players);
+    } catch (error) {
+      console.error('Failed to fetch user roster:', error);
+    } finally {
+      setLoadingRoster(false);
+    }
+  };
+
+  // Fetch league members and their rosters
+  const fetchLeagueMembers = async () => {
+    if (!sleeperConnected || !sleeperLeague || !sleeperUser) return;
+    if (!sleeperLeague.users || !Array.isArray(sleeperLeague.users)) return;
+    
+    try {
+      const rosters = await getLeagueRosters(sleeperLeague.league_id);
+      const members = sleeperLeague.users
+        .filter(user => user.user_id !== sleeperUser.user_id) // Exclude current user
+        .map(user => {
+          const roster = rosters.find(r => r.owner_id === user.user_id);
+          return {
+            userId: user.user_id,
+            displayName: user.display_name || user.username || 'Unknown User',
+            roster: roster
+          };
+        });
+      
+      setLeagueMembers(members);
+      
+      // Also fetch all league players for search functionality
+      await fetchAllLeaguePlayers(rosters);
+    } catch (error) {
+      console.error('Failed to fetch league members:', error);
+    }
+  };
+
+  // Fetch all players from all teams in the league for search
+  const fetchAllLeaguePlayers = async (rosters) => {
+    if (!sleeperLeague?.users || !sleeperUser || !rosters) return;
+    
+    try {
+      const allPlayers = await getAllPlayers();
+      const leaguePlayers = [];
+      
+      rosters.forEach(roster => {
+        if (roster.owner_id === sleeperUser.user_id) return; // Skip current user's roster
+        
+        const owner = sleeperLeague.users.find(user => user.user_id === roster.owner_id);
+        const ownerName = owner?.display_name || owner?.username || 'Unknown';
+        
+        if (roster.players) {
+          roster.players.forEach(playerId => {
+            const player = allPlayers[playerId];
+            if (player) {
+              leaguePlayers.push({
+                id: playerId,
+                name: `${player.first_name} ${player.last_name}`,
+                position: player.position,
+                team: player.team,
+                ownerName: ownerName,
+                ownerId: roster.owner_id,
+                isStarter: roster.starters && roster.starters.includes(playerId)
+              });
+            }
+          });
+        }
+      });
+      
+      setAllLeaguePlayers(leaguePlayers);
+    } catch (error) {
+      console.error('Failed to fetch all league players:', error);
+    }
+  };
+
+  // Fetch opponent roster when selected
+  const fetchOpponentRoster = async (member) => {
+    if (!member.roster || !member.roster.players) {
+      setOpponentRosterPlayers([]);
+      return;
+    }
+    
+    setLoadingRoster(true);
+    try {
+      const allPlayers = await getAllPlayers();
+      const players = member.roster.players.map(playerId => {
+        const player = allPlayers[playerId];
+        if (!player) return null;
+        
+        return {
+          id: playerId,
+          name: `${player.first_name} ${player.last_name}`,
+          position: player.position,
+          team: player.team,
+          isStarter: member.roster.starters && member.roster.starters.includes(playerId)
+        };
+      }).filter(Boolean);
+      
+      setOpponentRosterPlayers(players);
+    } catch (error) {
+      console.error('Failed to fetch opponent roster:', error);
+    } finally {
+      setLoadingRoster(false);
+    }
+  };
+
+  // Load roster data when connected and roster is available
+  useEffect(() => {
+    if (sleeperConnected && sleeperLeague && userRoster) {
+      fetchUserRoster();
+    }
+  }, [sleeperConnected, sleeperLeague, userRoster]);
+
+  // Load league members and search data immediately when connected (independent of userRoster)
+  useEffect(() => {
+    if (sleeperConnected && sleeperLeague) {
+      fetchLeagueMembers();
+    }
+  }, [sleeperConnected, sleeperLeague]);
+
+  // Add roster player to trade
+  const addRosterPlayer = (player, isYourPlayer) => {
+    const players = isYourPlayer ? tradeYourPlayers : tradeTheirPlayers;
+    const alreadyAdded = players.some(p => p.name === player.name);
+    
+    if (alreadyAdded) {
+      Alert.alert('Already Added', `${player.name} is already in this side of the trade.`);
+      return;
+    }
+
+    const newPlayer = {
+      id: `roster_${player.id}`,
+      name: player.name,
+      position: player.position,
+      fromRoster: true,
+      isStarter: player.isStarter,
+      ownerName: player.ownerName
+    };
+
+    if (isYourPlayer) {
+      updateTradeYourPlayers([...tradeYourPlayers, newPlayer]);
+    } else {
+      updateTradeTheirPlayers([...tradeTheirPlayers, newPlayer]);
+    }
+    
+    // Clear search after adding
+    setPlayerSearchText('');
+    setShowSearchResults(false);
+  };
+
+  // Handle player search
+  const handlePlayerSearch = (text) => {
+    setPlayerSearchText(text);
+    
+    if (text.length < 2) {
+      setSearchResults([]);
+      setShowSearchResults(false);
+      return;
+    }
+    
+    const filtered = allLeaguePlayers.filter(player =>
+      player.name.toLowerCase().includes(text.toLowerCase()) ||
+      player.position.toLowerCase().includes(text.toLowerCase()) ||
+      player.team?.toLowerCase().includes(text.toLowerCase()) ||
+      player.ownerName.toLowerCase().includes(text.toLowerCase())
+    );
+    
+    setSearchResults(filtered.slice(0, 10)); // Limit to 10 results
+    setShowSearchResults(true);
+  };
+
+  // Add player from search results
+  const addPlayerFromSearch = (player) => {
+    addRosterPlayer(player, false); // Add to "their side" since this is for opponent players
+  };
+
+  const getGradeColor = (grade) => {
+    const gradeValue = grade?.charAt(0)?.toUpperCase();
+    switch (gradeValue) {
+      case 'A': return theme.colors.success;
+      case 'B': return theme.colors.info;
+      case 'C': return theme.colors.warning;
+      case 'D': 
+      case 'F': return theme.colors.error;
+      default: return theme.colors.gray400;
+    }
+  };
+
+  const renderPlayer = ({ item, isYourPlayer }) => (
+    <View style={styles.playerCard}>
+      <View style={styles.playerInfo}>
+        <Text style={styles.playerName}>{item.name}</Text>
+        <Text style={styles.playerPosition}>{item.position}</Text>
+      </View>
+      <TouchableOpacity
+        style={styles.removeButton}
+        onPress={() => removePlayer(item.id, isYourPlayer)}
+      >
+        <Text style={styles.removeButtonText}>✕</Text>
+      </TouchableOpacity>
+    </View>
+  );
+
+  return (
+    <SafeAreaView style={styles.container}>
+      <LinearGradient colors={['#000000', '#1A1A1A']} style={styles.background}>
+        <ScrollView style={styles.scrollView} showsVerticalScrollIndicator={false}>
+          <View style={styles.header}>
+            <Text style={styles.title}>Trade Analyzer</Text>
+            <Text style={styles.subtitle}>Get AI-powered trade evaluations</Text>
+          </View>
+
+          {/* League Type Selector */}
+          <View style={styles.leagueTypeSection}>
+            <Text style={styles.sectionTitle}>League Type</Text>
+            <View style={styles.leagueTypeButtons}>
+              <TouchableOpacity
+                style={[styles.leagueTypeButton, leagueType === 'redraft' && styles.activeLeagueType]}
+                onPress={() => setLeagueType('redraft')}
+              >
+                <Text style={[styles.leagueTypeText, leagueType === 'redraft' && styles.activeLeagueTypeText]}>
+                  Redraft
+                </Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[styles.leagueTypeButton, leagueType === 'dynasty' && styles.activeLeagueType]}
+                onPress={() => setLeagueType('dynasty')}
+              >
+                <Text style={[styles.leagueTypeText, leagueType === 'dynasty' && styles.activeLeagueTypeText]}>
+                  Dynasty
+                </Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+
+
+          {/* Smart Player Search - Always Visible */}
+          <View style={styles.rosterSections}>
+            <View style={styles.rosterSection}>
+              <View style={styles.sectionHeader}>
+                <Text style={styles.sectionTitle}>Search League Players</Text>
+                <Text style={styles.searchSubtitle}>
+                  {sleeperConnected && sleeperLeague ? 'Find players from any team' : 'Connect to Sleeper to search'}
+                </Text>
+              </View>
+              
+              {sleeperConnected && sleeperLeague && (
+                <View style={styles.searchContainer}>
+                  <TextInput
+                    style={styles.searchInput}
+                    value={playerSearchText}
+                    onChangeText={handlePlayerSearch}
+                    placeholder="Search by player name, position, or team owner..."
+                    placeholderTextColor={theme.colors.gray500}
+                    onFocus={() => setShowSearchResults(true)}
+                  />
+                  
+                  {showSearchResults && searchResults.length > 0 && (
+                    <View style={styles.searchResults}>
+                      <FlatList
+                        data={searchResults}
+                        renderItem={({ item }) => (
+                          <TouchableOpacity 
+                            style={styles.searchResultCard}
+                            onPress={() => addPlayerFromSearch(item)}
+                          >
+                            <View style={styles.searchPlayerInfo}>
+                              <Text style={styles.searchPlayerName}>
+                                {item.name} {item.isStarter && '⭐'}
+                              </Text>
+                              <Text style={styles.searchPlayerDetails}>
+                                {item.position} - {item.team}
+                              </Text>
+                              <Text style={styles.searchPlayerOwner}>
+                                Owned by: {item.ownerName}
+                              </Text>
+                            </View>
+                            <View style={styles.addPlayerIcon}>
+                              <Text style={styles.addPlayerIconText}>+</Text>
+                            </View>
+                          </TouchableOpacity>
+                        )}
+                        keyExtractor={(item) => item.id}
+                        style={styles.searchResultsList}
+                        showsVerticalScrollIndicator={false}
+                      />
+                    </View>
+                  )}
+                  
+                  {showSearchResults && playerSearchText.length >= 2 && searchResults.length === 0 && (
+                    <View style={styles.noResults}>
+                      <Text style={styles.noResultsText}>No players found</Text>
+                    </View>
+                  )}
+                </View>
+              )}
+            </View>
+          </View>
+
+          {/* Sleeper Roster Sections */}
+          {sleeperConnected && sleeperLeague && (
+            <View style={styles.rosterSections}>
+              {/* User Roster */}
+              <View style={styles.rosterSection}>
+                <View style={styles.sectionHeader}>
+                  <Text style={styles.sectionTitle}>Your {sleeperLeague.name} Roster</Text>
+                  <TouchableOpacity onPress={fetchUserRoster} disabled={loadingRoster}>
+                    <Text style={styles.refreshText}>
+                      {loadingRoster ? 'Loading...' : '🔄'}
+                    </Text>
+                  </TouchableOpacity>
+                </View>
+                
+                {userRosterPlayers.length > 0 ? (
+                  <FlatList
+                    data={userRosterPlayers}
+                    renderItem={({ item }) => (
+                      <TouchableOpacity 
+                        style={[styles.rosterPlayerCard, item.isStarter && styles.starterCard]} 
+                        onPress={() => addRosterPlayer(item, true)}
+                      >
+                        <View style={styles.playerInfo}>
+                          <Text style={styles.rosterPlayerName}>
+                            {item.name} {item.isStarter && '⭐'}
+                          </Text>
+                          <Text style={styles.rosterPlayerDetails}>
+                            {item.position} - {item.team}
+                          </Text>
+                        </View>
+                        <View style={styles.addPlayerIcon}>
+                          <Text style={styles.addPlayerIconText}>+</Text>
+                        </View>
+                      </TouchableOpacity>
+                    )}
+                    keyExtractor={(item) => item.id}
+                    style={styles.rosterList}
+                    showsVerticalScrollIndicator={false}
+                    horizontal={true}
+                  />
+                ) : loadingRoster ? (
+                  <Text style={styles.loadingText}>Loading your roster...</Text>
+                ) : (
+                  <Text style={styles.emptyText}>No roster data available</Text>
+                )}
+              </View>
+
+              {/* Traditional Team Selection (Optional) */}
+              <View style={styles.rosterSection}>
+                <View style={styles.sectionHeader}>
+                  <Text style={styles.sectionTitle}>Browse by Team</Text>
+                  {selectedOpponent && (
+                    <TouchableOpacity onPress={() => setSelectedOpponent(null)}>
+                      <Text style={styles.clearText}>Clear</Text>
+                    </TouchableOpacity>
+                  )}
+                </View>
+                
+                {!selectedOpponent ? (
+                  <FlatList
+                    data={leagueMembers}
+                    renderItem={({ item }) => (
+                      <TouchableOpacity 
+                        style={styles.memberCard}
+                        onPress={() => {
+                          setSelectedOpponent(item);
+                          fetchOpponentRoster(item);
+                        }}
+                      >
+                        <Text style={styles.memberName}>{item.displayName}</Text>
+                        <Text style={styles.memberDetails}>
+                          {item.roster ? `${item.roster.players?.length || 0} players` : 'No roster'}
+                        </Text>
+                      </TouchableOpacity>
+                    )}
+                    keyExtractor={(item) => item.userId}
+                    style={styles.membersList}
+                    showsVerticalScrollIndicator={false}
+                    horizontal={true}
+                  />
+                ) : (
+                  <View>
+                    <Text style={styles.selectedOpponentText}>
+                      Browsing: {selectedOpponent.displayName}
+                    </Text>
+                    {opponentRosterPlayers.length > 0 ? (
+                      <FlatList
+                        data={opponentRosterPlayers}
+                        renderItem={({ item }) => (
+                          <TouchableOpacity 
+                            style={[styles.rosterPlayerCard, item.isStarter && styles.starterCard]} 
+                            onPress={() => addRosterPlayer(item, false)}
+                          >
+                            <View style={styles.playerInfo}>
+                              <Text style={styles.rosterPlayerName}>
+                                {item.name} {item.isStarter && '⭐'}
+                              </Text>
+                              <Text style={styles.rosterPlayerDetails}>
+                                {item.position} - {item.team}
+                              </Text>
+                            </View>
+                            <View style={styles.addPlayerIcon}>
+                              <Text style={styles.addPlayerIconText}>+</Text>
+                            </View>
+                          </TouchableOpacity>
+                        )}
+                        keyExtractor={(item) => item.id}
+                        style={styles.rosterList}
+                        showsVerticalScrollIndicator={false}
+                        horizontal={true}
+                      />
+                    ) : loadingRoster ? (
+                      <Text style={styles.loadingText}>Loading team roster...</Text>
+                    ) : (
+                      <Text style={styles.emptyText}>No roster data available</Text>
+                    )}
+                  </View>
+                )}
+              </View>
+            </View>
+          )}
+
+          {/* Trade Display */}
+          <View style={styles.tradeSection}>
+            <View style={styles.tradeHeader}>
+              <Text style={styles.sectionTitle}>Trade Details</Text>
+              {(tradeYourPlayers.length > 0 || tradeTheirPlayers.length > 0) && (
+                <TouchableOpacity onPress={clearTrade}>
+                  <Text style={styles.clearText}>Clear All</Text>
+                </TouchableOpacity>
+              )}
+            </View>
+
+            <View style={styles.tradeSides}>
+              {/* Your Side */}
+              <View style={styles.tradeSide}>
+                <Text style={styles.tradeSideTitle}>You Give</Text>
+                {tradeYourPlayers.length === 0 ? (
+                  <Text style={styles.emptyText}>No players added</Text>
+                ) : (
+                  <FlatList
+                    data={tradeYourPlayers}
+                    renderItem={({ item }) => renderPlayer({ item, isYourPlayer: true })}
+                    keyExtractor={(item) => item.id}
+                    scrollEnabled={false}
+                  />
+                )}
+              </View>
+
+              <View style={styles.tradeArrow}>
+                <Text style={styles.arrowText}>⇄</Text>
+              </View>
+
+              {/* Their Side */}
+              <View style={styles.tradeSide}>
+                <Text style={styles.tradeSideTitle}>You Get</Text>
+                {tradeTheirPlayers.length === 0 ? (
+                  <Text style={styles.emptyText}>No players added</Text>
+                ) : (
+                  <FlatList
+                    data={tradeTheirPlayers}
+                    renderItem={({ item }) => renderPlayer({ item, isYourPlayer: false })}
+                    keyExtractor={(item) => item.id}
+                    scrollEnabled={false}
+                  />
+                )}
+              </View>
+            </View>
+
+            {tradeYourPlayers.length > 0 && tradeTheirPlayers.length > 0 && (
+              <TouchableOpacity
+                style={[styles.analyzeButton, isLoading && styles.analyzeButtonDisabled]}
+                onPress={analyzeTheTrade}
+                disabled={isLoading}
+              >
+                <Text style={styles.analyzeButtonText}>
+                  {isLoading ? 'Analyzing Trade...' : 'Analyze Trade'}
+                </Text>
+              </TouchableOpacity>
+            )}
+          </View>
+
+          {/* Analysis Results */}
+          {tradeAnalysis && (
+            <View style={styles.resultsSection}>
+              <Text style={styles.sectionTitle}>AI Analysis</Text>
+              
+              <View style={styles.gradeCard}>
+                <Text style={styles.gradeLabel}>Trade Grade</Text>
+                <Text style={[styles.gradeValue, { color: getGradeColor(tradeAnalysis.grade) }]}>
+                  {tradeAnalysis.grade}
+                </Text>
+              </View>
+
+              <View style={styles.recommendationCard}>
+                <Text style={styles.recommendationLabel}>Recommendation</Text>
+                <Text style={[
+                  styles.recommendationValue,
+                  { color: tradeAnalysis.recommendation === 'Accept' ? theme.colors.success : theme.colors.warning }
+                ]}>
+                  {tradeAnalysis.recommendation}
+                </Text>
+              </View>
+
+              <View style={styles.reasoningCard}>
+                <Text style={styles.reasoningLabel}>Analysis</Text>
+                <Text style={styles.reasoningText}>{tradeAnalysis.reasoning}</Text>
+              </View>
+
+              {tradeAnalysis.keyFactors && tradeAnalysis.keyFactors.length > 0 && (
+                <View style={styles.factorsCard}>
+                  <Text style={styles.factorsLabel}>Key Factors</Text>
+                  {tradeAnalysis.keyFactors.map((factor, index) => (
+                    <Text key={index} style={styles.factorText}>• {factor}</Text>
+                  ))}
+                </View>
+              )}
+
+              {tradeAnalysis.personalizedInsights && (
+                <View style={styles.insightsCard}>
+                  <Text style={styles.insightsLabel}>Your Team Analysis</Text>
+                  
+                  {tradeAnalysis.personalizedInsights.currentStrengths.length > 0 && (
+                    <View style={styles.insightSection}>
+                      <Text style={styles.insightSubLabel}>Current Strengths:</Text>
+                      <Text style={styles.insightText}>
+                        {tradeAnalysis.personalizedInsights.currentStrengths.join(', ')}
+                      </Text>
+                    </View>
+                  )}
+                  
+                  {tradeAnalysis.personalizedInsights.currentWeaknesses.length > 0 && (
+                    <View style={styles.insightSection}>
+                      <Text style={styles.insightSubLabel}>Current Needs:</Text>
+                      <Text style={styles.insightText}>
+                        {tradeAnalysis.personalizedInsights.currentWeaknesses.join(', ')}
+                      </Text>
+                    </View>
+                  )}
+                  
+                  {tradeAnalysis.personalizedInsights.tradeAddressesNeeds && (
+                    <View style={styles.insightSection}>
+                      <Text style={[styles.insightSubLabel, { color: theme.colors.success }]}>
+                        ✅ This trade addresses your team's needs
+                      </Text>
+                    </View>
+                  )}
+                </View>
+              )}
+
+              {tradeAnalysis.rosterImpact && (
+                <View style={styles.impactCard}>
+                  <Text style={styles.impactLabel}>Roster Impact</Text>
+                  {Object.entries(tradeAnalysis.rosterImpact.netPositionChange).map(([position, change]) => {
+                    if (change === 0) return null;
+                    return (
+                      <Text key={position} style={[
+                        styles.impactText,
+                        { color: change > 0 ? theme.colors.success : theme.colors.warning }
+                      ]}>
+                        {position}: {change > 0 ? '+' : ''}{change}
+                      </Text>
+                    );
+                  })}
+                </View>
+              )}
+            </View>
+          )}
+        </ScrollView>
+      </LinearGradient>
+    </SafeAreaView>
+  );
+};
+
+const styles = StyleSheet.create({
+  container: {
+    flex: 1,
+  },
+  background: {
+    flex: 1,
+  },
+  scrollView: {
+    flex: 1,
+  },
+  header: {
+    padding: 20,
+    alignItems: 'center',
+  },
+  title: {
+    fontSize: 24,
+    fontWeight: 'bold',
+    color: theme.colors.white,
+    marginBottom: 8,
+  },
+  subtitle: {
+    fontSize: 14,
+    color: theme.colors.gray400,
+  },
+  leagueTypeSection: {
+    paddingHorizontal: 20,
+    marginBottom: 20,
+  },
+  leagueTypeButtons: {
+    flexDirection: 'row',
+    gap: 12,
+  },
+  leagueTypeButton: {
+    flex: 1,
+    backgroundColor: theme.colors.gray800,
+    borderRadius: 8,
+    paddingVertical: 12,
+    alignItems: 'center',
+  },
+  activeLeagueType: {
+    backgroundColor: theme.colors.purple,
+  },
+  leagueTypeText: {
+    color: theme.colors.gray400,
+    fontWeight: 'bold',
+  },
+  activeLeagueTypeText: {
+    color: theme.colors.white,
+  },
+  sectionTitle: {
+    fontSize: 18,
+    fontWeight: 'bold',
+    color: theme.colors.white,
+    marginBottom: 12,
+  },
+  input: {
+    backgroundColor: theme.colors.gray800,
+    borderRadius: 8,
+    paddingVertical: 12,
+    paddingHorizontal: 16,
+    color: theme.colors.white,
+    fontSize: 16,
+  },
+  tradeSection: {
+    paddingHorizontal: 20,
+    marginBottom: 20,
+  },
+  tradeHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 12,
+  },
+  clearText: {
+    color: theme.colors.purple,
+    fontSize: 14,
+  },
+  tradeSides: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+  },
+  tradeSide: {
+    flex: 1,
+    backgroundColor: theme.colors.glassDark,
+    borderRadius: 12,
+    padding: 16,
+    minHeight: 120,
+  },
+  tradeSideTitle: {
+    color: theme.colors.purple,
+    fontSize: 14,
+    fontWeight: 'bold',
+    marginBottom: 8,
+  },
+  emptyText: {
+    color: theme.colors.gray500,
+    fontSize: 12,
+    fontStyle: 'italic',
+  },
+  tradeArrow: {
+    backgroundColor: theme.colors.purple,
+    borderRadius: 20,
+    width: 40,
+    height: 40,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  arrowText: {
+    color: theme.colors.white,
+    fontSize: 20,
+  },
+  playerCard: {
+    backgroundColor: theme.colors.gray800,
+    borderRadius: 8,
+    padding: 8,
+    marginBottom: 8,
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+  },
+  playerInfo: {
+    flex: 1,
+  },
+  playerName: {
+    color: theme.colors.white,
+    fontSize: 12,
+    fontWeight: 'bold',
+  },
+  playerPosition: {
+    color: theme.colors.gray400,
+    fontSize: 10,
+  },
+  removeButton: {
+    backgroundColor: theme.colors.error,
+    borderRadius: 12,
+    width: 24,
+    height: 24,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  removeButtonText: {
+    color: theme.colors.white,
+    fontSize: 12,
+  },
+  analyzeButton: {
+    backgroundColor: theme.colors.purple,
+    borderRadius: 12,
+    paddingVertical: 16,
+    alignItems: 'center',
+    marginTop: 16,
+  },
+  analyzeButtonDisabled: {
+    backgroundColor: theme.colors.gray600,
+  },
+  analyzeButtonText: {
+    color: theme.colors.white,
+    fontSize: 16,
+    fontWeight: 'bold',
+  },
+  resultsSection: {
+    paddingHorizontal: 20,
+    paddingBottom: 20,
+  },
+  gradeCard: {
+    backgroundColor: theme.colors.glassDark,
+    borderRadius: 12,
+    padding: 20,
+    alignItems: 'center',
+    marginBottom: 12,
+  },
+  gradeLabel: {
+    color: theme.colors.gray400,
+    fontSize: 14,
+    marginBottom: 8,
+  },
+  gradeValue: {
+    fontSize: 48,
+    fontWeight: 'bold',
+  },
+  recommendationCard: {
+    backgroundColor: theme.colors.glassDark,
+    borderRadius: 12,
+    padding: 16,
+    alignItems: 'center',
+    marginBottom: 12,
+  },
+  recommendationLabel: {
+    color: theme.colors.gray400,
+    fontSize: 14,
+    marginBottom: 4,
+  },
+  recommendationValue: {
+    fontSize: 18,
+    fontWeight: 'bold',
+  },
+  reasoningCard: {
+    backgroundColor: theme.colors.glassDark,
+    borderRadius: 12,
+    padding: 16,
+    marginBottom: 12,
+  },
+  reasoningLabel: {
+    color: theme.colors.purple,
+    fontSize: 16,
+    fontWeight: 'bold',
+    marginBottom: 8,
+  },
+  reasoningText: {
+    color: theme.colors.gray300,
+    fontSize: 14,
+    lineHeight: 20,
+  },
+  factorsCard: {
+    backgroundColor: theme.colors.glassDark,
+    borderRadius: 12,
+    padding: 16,
+  },
+  factorsLabel: {
+    color: theme.colors.purple,
+    fontSize: 16,
+    fontWeight: 'bold',
+    marginBottom: 8,
+  },
+  factorText: {
+    color: theme.colors.gray300,
+    fontSize: 14,
+    lineHeight: 20,
+    marginBottom: 4,
+  },
+  rosterSections: {
+    paddingHorizontal: 20,
+    marginBottom: 20,
+  },
+  rosterSection: {
+    marginBottom: 20,
+  },
+  sectionHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 12,
+  },
+  refreshText: {
+    color: theme.colors.purple,
+    fontSize: 14,
+  },
+  clearText: {
+    color: theme.colors.purple,
+    fontSize: 14,
+  },
+  rosterList: {
+    maxHeight: 120,
+  },
+  rosterPlayerCard: {
+    backgroundColor: theme.colors.gray800,
+    borderColor: theme.colors.gray600,
+    borderWidth: 1,
+    borderRadius: 8,
+    padding: 12,
+    marginRight: 8,
+    width: 140,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  starterCard: {
+    borderColor: theme.colors.purple,
+    backgroundColor: theme.colors.purple + '20',
+  },
+  rosterPlayerName: {
+    color: theme.colors.white,
+    fontSize: 14,
+    fontWeight: '600',
+  },
+  rosterPlayerDetails: {
+    color: theme.colors.gray400,
+    fontSize: 12,
+    marginTop: 2,
+  },
+  addPlayerIcon: {
+    backgroundColor: theme.colors.purple,
+    borderRadius: 12,
+    width: 24,
+    height: 24,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  addPlayerIconText: {
+    color: theme.colors.white,
+    fontSize: 16,
+    fontWeight: 'bold',
+  },
+  membersList: {
+    maxHeight: 100,
+  },
+  memberCard: {
+    backgroundColor: theme.colors.gray800,
+    borderColor: theme.colors.gray600,
+    borderWidth: 1,
+    borderRadius: 8,
+    padding: 12,
+    marginRight: 8,
+    width: 140,
+    alignItems: 'center',
+  },
+  memberName: {
+    color: theme.colors.white,
+    fontSize: 14,
+    fontWeight: '600',
+    textAlign: 'center',
+  },
+  memberDetails: {
+    color: theme.colors.gray400,
+    fontSize: 12,
+    marginTop: 4,
+    textAlign: 'center',
+  },
+  selectedOpponentText: {
+    color: theme.colors.purple,
+    fontSize: 14,
+    fontWeight: '600',
+    marginBottom: 12,
+  },
+  loadingText: {
+    color: theme.colors.gray400,
+    textAlign: 'center',
+    fontSize: 14,
+    padding: 20,
+  },
+  emptyText: {
+    color: theme.colors.gray500,
+    textAlign: 'center',
+    fontSize: 14,
+    padding: 20,
+  },
+  searchContainer: {
+    position: 'relative',
+    marginBottom: 16,
+  },
+  searchInput: {
+    backgroundColor: theme.colors.gray800,
+    borderRadius: 8,
+    paddingVertical: 12,
+    paddingHorizontal: 16,
+    color: theme.colors.white,
+    fontSize: 16,
+    borderWidth: 1,
+    borderColor: theme.colors.purple + '40',
+  },
+  searchSubtitle: {
+    fontSize: 12,
+    color: theme.colors.gray400,
+    marginTop: -8,
+    marginBottom: 8,
+  },
+  searchResults: {
+    position: 'absolute',
+    top: '100%',
+    left: 0,
+    right: 0,
+    backgroundColor: theme.colors.gray800,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: theme.colors.purple + '40',
+    zIndex: 1000,
+    maxHeight: 200,
+  },
+  searchResultsList: {
+    maxHeight: 200,
+  },
+  searchResultCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingVertical: 12,
+    paddingHorizontal: 16,
+    borderBottomWidth: 1,
+    borderBottomColor: theme.colors.gray700,
+  },
+  searchPlayerInfo: {
+    flex: 1,
+  },
+  searchPlayerName: {
+    color: theme.colors.white,
+    fontSize: 14,
+    fontWeight: 'bold',
+  },
+  searchPlayerDetails: {
+    color: theme.colors.gray400,
+    fontSize: 12,
+    marginTop: 2,
+  },
+  searchPlayerOwner: {
+    color: theme.colors.purple,
+    fontSize: 11,
+    marginTop: 2,
+    fontStyle: 'italic',
+  },
+  noResults: {
+    position: 'absolute',
+    top: '100%',
+    left: 0,
+    right: 0,
+    backgroundColor: theme.colors.gray800,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: theme.colors.purple + '40',
+    padding: 16,
+    alignItems: 'center',
+  },
+  noResultsText: {
+    color: theme.colors.gray400,
+    fontSize: 14,
+  },
+  insightsCard: {
+    backgroundColor: theme.colors.gray800,
+    borderRadius: 12,
+    padding: 16,
+    marginTop: 16,
+    borderWidth: 1,
+    borderColor: theme.colors.gray700,
+  },
+  insightsLabel: {
+    fontSize: 16,
+    fontWeight: '600',
+    color: theme.colors.white,
+    marginBottom: 12,
+  },
+  insightSection: {
+    marginBottom: 8,
+  },
+  insightSubLabel: {
+    fontSize: 14,
+    fontWeight: '500',
+    color: theme.colors.gray300,
+    marginBottom: 4,
+  },
+  insightText: {
+    fontSize: 14,
+    color: theme.colors.white,
+    lineHeight: 18,
+  },
+  impactCard: {
+    backgroundColor: theme.colors.gray800,
+    borderRadius: 12,
+    padding: 16,
+    marginTop: 16,
+    borderWidth: 1,
+    borderColor: theme.colors.gray700,
+  },
+  impactLabel: {
+    fontSize: 16,
+    fontWeight: '600',
+    color: theme.colors.white,
+    marginBottom: 12,
+  },
+  impactText: {
+    fontSize: 14,
+    fontWeight: '500',
+    lineHeight: 20,
+  },
+});
+
+export default TradeScreen;
